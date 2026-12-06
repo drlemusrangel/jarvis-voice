@@ -31,7 +31,7 @@
 <p><button class="btn alt" id="testBtn">Check my voice (no call)</button><button class="btn alt" id="addBtn">Improve my voiceprint</button><button class="btn warn" id="resetBtn">Re-record from scratch</button></p>
 <p><small id="vpInfo"></small></p></div>
 </div>
-<p class="sub" id="boot">Loading the voice engine (about 30 MB, only the first time)...</p>
+<p class="sub" style="font-size:11px;opacity:.6">Private Voice v2</p><p class="sub" id="boot">Loading the voice engine (about 30 MB, only the first time)...</p>
 </div>
 <script type="module">
 const AGENT_ID='agent_2501m918ks56f2ms2w24rz0605zk';
@@ -43,6 +43,10 @@ const PASSAGES=['JARVIS, this is Doctor Lemus-Rangel. I am recording my voice so
 const $=id=>document.getElementById(id);
 const log=(cls,t)=>{const p=document.createElement('p');p.className=cls;p.textContent=t;$('log').prepend(p);};
 const status=t=>{$('status').textContent=t;};
+const VERSION='v2';
+const diag=(event,extra)=>{try{fetch(VP_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:KEY,action:'log',data:Object.assign({event,version:VERSION,ua:navigator.userAgent.slice(0,160)},extra||{})})}).catch(()=>{});}catch(e){}};
+window.addEventListener('error',e=>diag('page_error',{msg:String(e.message||e.error||'').slice(0,300)}));
+window.addEventListener('unhandledrejection',e=>diag('promise_error',{msg:String((e.reason&&e.reason.message)||e.reason||'').slice(0,300)}));
 
 // ---------- voice engine in a worker ----------
 const workerSrc=`
@@ -61,7 +65,7 @@ onmessage=async e=>{const m=e.data;
 };`;
 const worker=new Worker(URL.createObjectURL(new Blob([workerSrc],{type:'text/javascript'})),{type:'module'});
 let reqId=0;const pending={};
-worker.onmessage=e=>{const m=e.data;if(m.type==='ready'){engineReady(m.dim);}else if(m.type==='error'){if(m.id&&pending[m.id]){pending[m.id].rej(new Error(m.msg));delete pending[m.id];}else{$('boot').textContent='Voice engine failed to load: '+m.msg+'. Check your connection and reload.';}}else if(m.type==='emb'){pending[m.id].res(m.v);delete pending[m.id];}};
+worker.onmessage=e=>{const m=e.data;if(m.type==='ready'){diag('engine_ready',{dim:m.dim});engineReady(m.dim);}else if(m.type==='error'){if(m.id&&pending[m.id]){pending[m.id].rej(new Error(m.msg));delete pending[m.id];}else{diag('engine_failed',{msg:m.msg});$('boot').textContent='Voice engine failed to load: '+m.msg+'. Check your connection and reload.';}}else if(m.type==='emb'){pending[m.id].res(m.v);delete pending[m.id];}};
 const embed=samples=>new Promise((res,rej)=>{const id=++reqId;pending[id]={res,rej};worker.postMessage({type:'embed',id,samples},[samples.buffer]);});
 worker.postMessage({type:'init',url:MODEL_URL});
 
@@ -82,8 +86,11 @@ let ac=null,micStream=null,frameCb=null,carry=new Float32Array(0);
 const workletSrc=`class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true;}}registerProcessor('tap',Tap);`;
 async function micStart(){
   if(ac)return;
-  micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
-  try{ac=new AudioContext({sampleRate:SR});}catch(e){ac=new AudioContext();}
+  // create and resume the audio engine synchronously inside the tap (Android requires a user gesture)
+  ac=new AudioContext();const resumed=ac.resume().catch(()=>{});
+  try{micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});}
+  catch(e){try{ac.close();}catch(x){}ac=null;throw e;}
+  await resumed;
   await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc],{type:'text/javascript'})));
   const src=ac.createMediaStreamSource(micStream);const node=new AudioWorkletNode(ac,'tap');
   const ratio=ac.sampleRate/SR;
@@ -97,21 +104,29 @@ async function micStart(){
 async function micStop(){frameCb=null;try{micStream&&micStream.getTracks().forEach(t=>t.stop());}catch(e){}try{ac&&await ac.close();}catch(e){}ac=null;micStream=null;carry=new Float32Array(0);}
 
 // ---------- speech detector (energy + adaptive noise floor) ----------
-function makeVad(){let floor=-60;return fr=>{let s=0;for(const v of fr)s+=v*v;const db=10*Math.log10(s/fr.length+1e-10);
-  if(db<floor)floor=floor*0.9+db*0.1;else floor=floor*0.995+db*0.005;floor=Math.max(floor,-75);
-  return {db,speech:db>floor+10&&db>-52};};}
+function makeVad(){const hist=[];let n=0,floor=-70;return fr=>{let s=0;for(const v of fr)s+=v*v;const db=10*Math.log10(s/fr.length+1e-10);
+  hist.push(db);if(hist.length>150)hist.shift();
+  if(++n%5===0){const srt=hist.slice().sort((a,b)=>a-b);floor=Math.max(-80,srt[Math.floor(srt.length*0.1)]);}
+  return {db,speech:db>floor+8&&db>-58};};}
 
 // ---------- enrollment ----------
 let enrollStep=0,enrollEmbs=[],enrolling=false,addMode=false;
 function showEnroll(add){addMode=!!add;enrollStep=0;enrollEmbs=[];$('main').classList.add('hide');$('enroll').classList.remove('hide');$('passage').textContent=PASSAGES[0];$('enrollMsg').textContent='Passage 1 of 3';$('recBtn').textContent='Record';}
 $('recBtn').onclick=async()=>{
   if(enrolling)return;enrolling=true;$('recBtn').textContent='Listening... read now';
-  await micStart();const vad=makeVad();const voiced=[];let t0=performance.now(),last=performance.now();
-  await new Promise(done=>{frameCb=fr=>{const v=vad(fr);if(v.speech){voiced.push(fr);last=performance.now();}
-    const sec=voiced.length*FRAME/SR;$('enrollBar').style.width=Math.min(100,sec/9*100)+'%';$('enrollSec').textContent=sec.toFixed(1)+' s of voice';
-    const el=performance.now()-t0;if((sec>=9&&performance.now()-last>700)||el>25000){frameCb=null;done();}};});
+  try{
+  try{await micStart();}catch(e){diag('mic_failed',{msg:String(e&&e.message||e),name:e&&e.name});throw new Error('I could not open the microphone ('+(e&&e.name||'error')+'). Allow microphone access for this page in your browser and tap Record again.');}
+  diag('enroll_start',{step:enrollStep,rate:ac&&ac.sampleRate});
+  const vad=makeVad();const voiced=[];let t0=performance.now(),last=performance.now(),frames=0,peak=-99;
+  await new Promise(done=>{frameCb=fr=>{frames++;const v=vad(fr);if(v.db>peak)peak=v.db;if(v.speech){voiced.push(fr);last=performance.now();}
+    const sec=voiced.length*FRAME/SR;$('enrollBar').style.width=Math.min(100,sec/9*100)+'%';$('enrollSec').textContent=sec.toFixed(1)+' s of voice'+(v.speech?' (hearing you)':'');
+    const el=performance.now()-t0;const quiet=performance.now()-last;if((sec>=9&&quiet>700)||(sec>=5&&quiet>2000)||el>30000){frameCb=null;done();}};
+    setTimeout(()=>{if(frames===0){frameCb=null;done();}},4000);});
+  if(frames===0){diag('no_audio_frames',{rate:ac&&ac.sampleRate});await micStop();throw new Error('The microphone opened but sent no sound. Close other apps using the mic and tap Record again.');}
+  diag('enroll_heard',{step:enrollStep,sec:+(voiced.length*FRAME/SR).toFixed(1),peak:+peak.toFixed(1),frames});
   const all=new Float32Array(voiced.length*FRAME);voiced.forEach((f,i)=>all.set(f,i*FRAME));
   if(all.length<SR*4){$('enrollMsg').textContent='I did not hear enough. Please try that passage again, a little closer to the phone.';$('recBtn').textContent='Record again';enrolling=false;return;}
+  $('recBtn').textContent='Learning your voice...';
   // several embeddings per passage (2-second slices) for a robust voiceprint
   for(let s=0;s+SR*2<=all.length;s+=SR*1.5){enrollEmbs.push(norm(await embed(all.slice(s,s+SR*2))));}
   enrollStep++;enrolling=false;
@@ -123,7 +138,9 @@ $('recBtn').onclick=async()=>{
   selfS.sort((a,b)=>a-b);const p10=selfS[Math.floor(selfS.length*0.1)]||0.6;
   VP={embs:embs.map(e=>Float32Array.from(e)),threshold:Math.max(0.35,Math.min(0.6,+(p10-0.2).toFixed(2))),updated:new Date().toISOString(),slices:embs.length};
   const ok=await vpSave(VP);$('enroll').classList.add('hide');showMain();
+  diag('enroll_saved',{slices:VP.slices,threshold:VP.threshold,server:ok});
   log('sys','Voiceprint saved ('+VP.slices+' samples, strictness '+VP.threshold+')'+(ok?'':' on this phone only (server save failed)')+'. Use "Check my voice" with someone else talking to see the difference.');
+  }catch(e){diag('enroll_error',{msg:String(e&&e.message||e).slice(0,300)});frameCb=null;$('enrollMsg').textContent=String(e&&e.message||e);$('recBtn').textContent='Record again';enrolling=false;}
 };
 
 // ---------- gate ----------
@@ -171,12 +188,12 @@ function showLinks(text){const box=$('links');box.innerHTML='<b>Links from JARVI
 let wakeLock=null;
 async function startCall(){
   live=true;$('orb').textContent='Connecting...';status('Connecting to JARVIS...');
-  outCtx=new AudioContext();await outCtx.resume();
-  await micStart();
+  outCtx=new AudioContext();const micP=micStart();await outCtx.resume();
+  await micP;
   try{wakeLock=await navigator.wakeLock.request('screen');}catch(e){}
   gate=makeGate(sendAudio,st=>{const pct=Math.max(0,Math.min(100,Math.round(st.score*100)));$('matchBar').style.width=pct+'%';$('matchBar').style.background=st.verdict==='owner'?'#22c55e':'#f59e0b';$('matchTxt').textContent='Voice match: '+pct+'% '+(st.verdict==='owner'?'- you':'- other voice, blocked');$('orb').classList.toggle('blocked',st.verdict!=='owner');});
   ws=new WebSocket('wss://api.elevenlabs.io/v1/convai/conversation?agent_id='+AGENT_ID);
-  ws.onopen=()=>{ws.send(JSON.stringify({type:'conversation_initiation_client_data'}));frameCb=fr=>gate.frame(fr);$('orb').textContent='Listening to you';$('orb').classList.add('live');status('Only your voice gets through. Tap the circle to end.');
+  ws.onopen=()=>{diag('call_open',{rate:ac&&ac.sampleRate});ws.send(JSON.stringify({type:'conversation_initiation_client_data'}));frameCb=fr=>gate.frame(fr);$('orb').textContent='Listening to you';$('orb').classList.add('live');status('Only your voice gets through. Tap the circle to end.');
     ws.send(JSON.stringify({type:'contextual_update',text:'This call uses Private Voice: speech from anyone other than Dr. Lemus-Rangel is removed on his phone before you hear it, so everything you hear is him.'}));};
   ws.onmessage=e=>{let m;try{m=JSON.parse(e.data);}catch(x){return;}
     switch(m.type){
@@ -188,17 +205,17 @@ async function startCall(){
       case 'client_tool_call':{const c=m.client_tool_call;let res='shown';if(c.tool_name==='show_links')showLinks(c.parameters&&c.parameters.links);else res='not available on this page';
         ws.send(JSON.stringify({type:'client_tool_result',tool_call_id:c.tool_call_id,result:res,is_error:c.tool_name!=='show_links'}));break;}
       case 'error':log('sys','JARVIS error: '+JSON.stringify(m).slice(0,200));break;}};
-  ws.onclose=ev=>{if(live){log('sys','Call ended'+(ev.reason?': '+ev.reason:'')+'.');endCall();}};
+  ws.onclose=ev=>{diag('call_closed',{code:ev.code,reason:String(ev.reason||'').slice(0,200),blocked:gate?+gate.blocked().toFixed(1):0});if(live){log('sys','Call ended'+(ev.reason?': '+ev.reason:'')+'.');endCall();}};
   ws.onerror=()=>{log('sys','Connection problem. Tap to try again.');};
   const tick=setInterval(()=>{if(!live){clearInterval(tick);return;}$('blockTxt').textContent='Blocked: '+gate.blocked().toFixed(1)+' s';},500);
 }
 async function endCall(){live=false;frameCb=null;try{gate&&gate.flush();}catch(e){}try{ws&&ws.readyState<2&&ws.close();}catch(e){}ws=null;stopPlay();try{outCtx&&outCtx.close();}catch(e){}outCtx=null;await micStop();try{wakeLock&&wakeLock.release();}catch(e){}
   $('orb').textContent='Tap to talk';$('orb').classList.remove('live','blocked','talking');status('Ready. Only your voice gets through.');}
-$('orb').onclick=()=>{if(testing)return;live?endCall():startCall().catch(e=>{log('sys','Could not start: '+e.message);endCall();});};
+$('orb').onclick=()=>{if(testing)return;live?endCall():startCall().catch(e=>{diag('call_start_failed',{msg:String(e&&e.message||e),name:e&&e.name});log('sys','Could not start: '+e.message);endCall();});};
 
 // ---------- check mode (no call) ----------
 $('testBtn').onclick=async()=>{if(live)return;if(testing){testing=false;frameCb=null;await micStop();$('testBtn').textContent='Check my voice (no call)';status('Ready. Only your voice gets through.');return;}
-  testing=true;$('testBtn').textContent='Stop check';status('Talk, then let someone else talk. Green = you, orange = blocked.');await micStart();
+  testing=true;$('testBtn').textContent='Stop check';status('Talk, then let someone else talk. Green = you, orange = blocked.');try{await micStart();}catch(e){diag('mic_failed',{msg:String(e&&e.message||e),name:e&&e.name});testing=false;$('testBtn').textContent='Check my voice (no call)';status('Could not open the microphone. Allow microphone access for this page.');return;}
   const g=makeGate(()=>{},st=>{const pct=Math.max(0,Math.min(100,Math.round(st.score*100)));$('matchBar').style.width=pct+'%';$('matchBar').style.background=st.verdict==='owner'?'#22c55e':'#f59e0b';$('matchTxt').textContent='Voice match: '+pct+'% '+(st.verdict==='owner'?'- you':'- other voice, blocked');});
   frameCb=fr=>g.frame(fr);};
 $('addBtn').onclick=()=>{if(!live&&!testing)showEnroll(true);};
@@ -207,6 +224,6 @@ $('strict').oninput=e=>{if(!VP)return;VP.threshold=+e.target.value;$('strictVal'
 $('strict').onchange=()=>{if(VP)vpSave(VP);};
 
 function showMain(){$('main').classList.remove('hide');$('strict').value=VP.threshold;$('strictVal').textContent=VP.threshold.toFixed(2);$('vpInfo').textContent='Voiceprint: '+VP.embs.length+' samples, saved '+(VP.updated||'').slice(0,10)+'. Stored only in your own database and on this phone.';status('Ready. Only your voice gets through.');}
-let DIM=0;async function engineReady(d){DIM=d;if(!KEY)return;$('boot').textContent='';VP=await vpLoad();if(VP&&VP.embs&&VP.embs.length&&VP.embs[0].length===DIM){VP.embs=VP.embs.map(e=>Float32Array.from(e));showMain();}else showEnroll(false);}
+let DIM=0;async function engineReady(d){DIM=d;if(!KEY)return;$('boot').textContent='';VP=await vpLoad();diag('page_loaded',{has_voiceprint:!!(VP&&VP.embs&&VP.embs.length&&VP.embs[0].length===DIM)});if(VP&&VP.embs&&VP.embs.length&&VP.embs[0].length===DIM){VP.embs=VP.embs.map(e=>Float32Array.from(e));showMain();}else showEnroll(false);}
 if(!KEY){$('boot').textContent='This page needs your private link. Ask JARVIS for "my Private Voice link".';}
 </script></body></html>
