@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><meta name="theme-color" content="#0b1220">
+<title>JARVIS - Private Voice</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#e7ecf5;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;font-size:17px;line-height:1.4}
+.wrap{max-width:640px;margin:0 auto;padding:18px 16px 80px}h1{font-size:22px;margin:4px 0 2px;letter-spacing:.3px}.sub{color:#9aa6bd;font-size:14px;margin:0 0 14px}
+.orb{width:190px;height:190px;border-radius:50%;margin:18px auto 10px;display:flex;align-items:center;justify-content:center;text-align:center;font-weight:700;font-size:18px;cursor:pointer;user-select:none;background:radial-gradient(circle at 35% 30%,#3b82f6,#1e3a8a 70%);box-shadow:0 0 0 6px rgba(59,130,246,.15);transition:transform .15s,box-shadow .2s}
+.orb.live{background:radial-gradient(circle at 35% 30%,#22c55e,#14532d 70%)}.orb.talking{box-shadow:0 0 0 14px rgba(34,197,94,.25)}.orb.blocked{background:radial-gradient(circle at 35% 30%,#f59e0b,#7c2d12 70%)}.orb:active{transform:scale(.97)}
+.status{text-align:center;min-height:24px;color:#cbd5e1}.meter{height:12px;background:#1f2a40;border-radius:8px;overflow:hidden;margin:10px 0 4px}.meter>div{height:100%;width:0;background:#64748b;transition:width .15s}
+.row{display:flex;justify-content:space-between;font-size:14px;color:#9aa6bd}.card{background:#121b2e;border:1px solid #22304d;border-radius:14px;padding:14px;margin:12px 0}
+.btn{display:inline-block;border:0;border-radius:12px;padding:12px 16px;font-size:16px;font-weight:700;background:#1e3a8a;color:#fff;margin:4px 6px 4px 0}.btn.alt{background:#22304d}.btn.warn{background:#7c2d12}
+.links a{display:block;color:#93c5fd;padding:8px 0;border-top:1px solid #22304d;word-break:break-word;text-decoration:none}.links div{padding:6px 0;border-top:1px solid #22304d}
+.log{font-size:14px;max-height:240px;overflow:auto}.log p{margin:4px 0}.me{color:#86efac}.jv{color:#93c5fd}.sys{color:#9aa6bd;font-style:italic}
+.passage{font-size:19px;background:#0f172a;border-radius:10px;padding:12px;margin:10px 0}.hide{display:none}input[type=range]{width:100%}small{color:#9aa6bd}
+</style></head><body><div class="wrap">
+<h1>JARVIS &middot; Private Voice</h1><p class="sub">JARVIS hears only your voice. Other people's speech is replaced with silence on your phone before it reaches JARVIS.</p>
+
+<div id="enroll" class="card hide"><b>Teach JARVIS your voice (one time, about 40 seconds)</b>
+<p><small>Find a fairly quiet spot. Tap Record and read the text out loud in your normal voice. Three short passages.</small></p>
+<div class="passage" id="passage"></div><div class="meter"><div id="enrollBar"></div></div><div class="row"><span id="enrollMsg">Passage 1 of 3</span><span id="enrollSec"></span></div>
+<button class="btn" id="recBtn">Record</button></div>
+
+<div id="main" class="hide">
+<div class="orb" id="orb">Tap to talk</div><div class="status" id="status">Loading your voiceprint...</div>
+<div class="meter"><div id="matchBar"></div></div><div class="row"><span id="matchTxt">Voice match: -</span><span id="blockTxt">Blocked: 0 s</span></div>
+<div class="card links" id="links"><b>Links from JARVIS</b><div><small>Links, forms and options JARVIS shows you appear here.</small></div></div>
+<div class="card"><b>What JARVIS heard and said</b><div class="log" id="log"></div></div>
+<div class="card"><b>Settings</b>
+<p><small>Strictness: higher blocks more voices but may sometimes miss you when you are hoarse or far from the phone.</small></p>
+<input type="range" id="strict" min="0.30" max="0.70" step="0.01"><div class="row"><span>Relaxed</span><span id="strictVal"></span><span>Strict</span></div>
+<p><button class="btn alt" id="testBtn">Check my voice (no call)</button><button class="btn alt" id="addBtn">Improve my voiceprint</button><button class="btn warn" id="resetBtn">Re-record from scratch</button></p>
+<p><small id="vpInfo"></small></p></div>
+</div>
+<p class="sub" id="boot">Loading the voice engine (about 30 MB, only the first time)...</p>
+</div>
+<script type="module">
+const AGENT_ID='agent_2501m918ks56f2ms2w24rz0605zk';
+const KEY=new URLSearchParams(location.search).get('k')||'';
+const VP_URL='https://rafa12345lemusrangel.app.n8n.cloud/webhook/jarvis-voiceprint';
+const MODEL_URL='https://huggingface.co/moeru-ai/sherpaw-campplus-zh-en-advanced/resolve/5fc23543ac94200ae77514cf1c40596c5d70f6e8/install/bin/wasm/preload.data';
+const SR=16000, FRAME=320, WIN=0.9, MAXWIN=1.6, OWNER_MEMORY=6000, MAX_HOLD=1700, OWNER_TAIL=250;
+const PASSAGES=['JARVIS, this is Doctor Lemus-Rangel. I am recording my voice so that you listen only to me, even in a busy cafe, a park or a hospital hallway.','Remind me tomorrow morning to call the IPA in Bakersfield, check on the referral network, and block two hours on Friday afternoon for charting and follow-up notes.','Do I have any reminders from my conversations? Read me the most important ones first, then help me turn the simple ones into tasks, a YouTube video or an Instagram post.'];
+const $=id=>document.getElementById(id);
+const log=(cls,t)=>{const p=document.createElement('p');p.className=cls;p.textContent=t;$('log').prepend(p);};
+const status=t=>{$('status').textContent=t;};
+
+// ---------- voice engine in a worker ----------
+const workerSrc=`
+import { loadVirtualData } from 'https://cdn.jsdelivr.net/npm/@sherpaw/preloader@0.3.0/dist/index.js';
+import { createExtractor, initSpeakerIdentificationModule } from 'https://cdn.jsdelivr.net/npm/@sherpaw/speaker-identification@0.3.0/dist/index.js';
+let ex=null;
+async function model(url){
+  try{const c=await caches.open('jarvis-voice-v1');let r=await c.match(url);if(!r){r=await fetch(url);if(!r.ok)throw new Error('model '+r.status);await c.put(url,r.clone());}return new Uint8Array(await r.arrayBuffer());}
+  catch(e){const r=await fetch(url);if(!r.ok)throw new Error('model '+r.status);return new Uint8Array(await r.arrayBuffer());}
+}
+onmessage=async e=>{const m=e.data;
+  try{
+    if(m.type==='init'){const mod=await initSpeakerIdentificationModule();loadVirtualData({module:mod,virtualData:{'speaker.onnx':await model(m.url)}});ex=createExtractor(mod,{model:'speaker.onnx',minDurationSeconds:0.4});postMessage({type:'ready',dim:ex.dimension});}
+    else if(m.type==='embed'){const t=performance.now();const v=ex.extract(m.samples,${SR});postMessage({type:'emb',id:m.id,v,ms:performance.now()-t},[v.buffer]);}
+  }catch(err){postMessage({type:'error',id:m.id,msg:String(err&&err.message||err)});}
+};`;
+const worker=new Worker(URL.createObjectURL(new Blob([workerSrc],{type:'text/javascript'})),{type:'module'});
+let reqId=0;const pending={};
+worker.onmessage=e=>{const m=e.data;if(m.type==='ready'){engineReady(m.dim);}else if(m.type==='error'){if(m.id&&pending[m.id]){pending[m.id].rej(new Error(m.msg));delete pending[m.id];}else{$('boot').textContent='Voice engine failed to load: '+m.msg+'. Check your connection and reload.';}}else if(m.type==='emb'){pending[m.id].res(m.v);delete pending[m.id];}};
+const embed=samples=>new Promise((res,rej)=>{const id=++reqId;pending[id]={res,rej};worker.postMessage({type:'embed',id,samples},[samples.buffer]);});
+worker.postMessage({type:'init',url:MODEL_URL});
+
+const norm=v=>{let s=0;for(const x of v)s+=x*x;s=Math.sqrt(s)||1;return Float32Array.from(v,x=>x/s);};
+const cos=(a,b)=>{let d=0;for(let i=0;i<a.length;i++)d+=a[i]*b[i];return d;};
+let VP=null; // {embs:[[...]], threshold}
+const scoreList=(e,list)=>{const n=norm(e);let best=-1,sum=0;for(const p of list){const c=cos(n,p);sum+=c;if(c>best)best=c;}return list.length?0.5*best+0.5*sum/list.length:0;};
+const score=e=>scoreList(e,VP.embs);
+
+// ---------- voiceprint storage ----------
+async function vpLoad(){try{const r=await fetch(VP_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:KEY,action:'get'})});const j=await r.json();if(j&&j.data&&j.data.embs&&j.data.embs.length)return j.data;}catch(e){}
+  try{const l=JSON.parse(localStorage.getItem('jarvis_vp')||'null');if(l&&l.embs)return l;}catch(e){}return null;}
+async function vpSave(d0){const d={...d0,embs:d0.embs.map(e=>Array.from(e,x=>Math.round(x*1e5)/1e5))};try{localStorage.setItem('jarvis_vp',JSON.stringify(d));}catch(e){}
+  try{const r=await fetch(VP_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:KEY,action:'save',data:d})});const j=await r.json();return !!(j&&j.ok);}catch(e){return false;}}
+
+// ---------- microphone ----------
+let ac=null,micStream=null,frameCb=null,carry=new Float32Array(0);
+const workletSrc=`class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true;}}registerProcessor('tap',Tap);`;
+async function micStart(){
+  if(ac)return;
+  micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
+  try{ac=new AudioContext({sampleRate:SR});}catch(e){ac=new AudioContext();}
+  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc],{type:'text/javascript'})));
+  const src=ac.createMediaStreamSource(micStream);const node=new AudioWorkletNode(ac,'tap');
+  const ratio=ac.sampleRate/SR;
+  node.port.onmessage=e=>{let x=e.data;
+    if(ratio!==1){const n=Math.floor(x.length/ratio);const y=new Float32Array(n);for(let i=0;i<n;i++){const p=i*ratio,j=Math.floor(p),f=p-j;y[i]=x[j]*(1-f)+(x[Math.min(j+1,x.length-1)]||0)*f;}x=y;}
+    const m=new Float32Array(carry.length+x.length);m.set(carry);m.set(x,carry.length);let o=0;
+    while(m.length-o>=FRAME){const fr=m.slice(o,o+FRAME);o+=FRAME;if(frameCb)frameCb(fr);}carry=m.slice(o);};
+  src.connect(node);const g=ac.createGain();g.gain.value=0;node.connect(g).connect(ac.destination);
+  if(ac.state==='suspended')await ac.resume();
+}
+async function micStop(){frameCb=null;try{micStream&&micStream.getTracks().forEach(t=>t.stop());}catch(e){}try{ac&&await ac.close();}catch(e){}ac=null;micStream=null;carry=new Float32Array(0);}
+
+// ---------- speech detector (energy + adaptive noise floor) ----------
+function makeVad(){let floor=-60;return fr=>{let s=0;for(const v of fr)s+=v*v;const db=10*Math.log10(s/fr.length+1e-10);
+  if(db<floor)floor=floor*0.9+db*0.1;else floor=floor*0.995+db*0.005;floor=Math.max(floor,-75);
+  return {db,speech:db>floor+10&&db>-52};};}
+
+// ---------- enrollment ----------
+let enrollStep=0,enrollEmbs=[],enrolling=false,addMode=false;
+function showEnroll(add){addMode=!!add;enrollStep=0;enrollEmbs=[];$('main').classList.add('hide');$('enroll').classList.remove('hide');$('passage').textContent=PASSAGES[0];$('enrollMsg').textContent='Passage 1 of 3';$('recBtn').textContent='Record';}
+$('recBtn').onclick=async()=>{
+  if(enrolling)return;enrolling=true;$('recBtn').textContent='Listening... read now';
+  await micStart();const vad=makeVad();const voiced=[];let t0=performance.now(),last=performance.now();
+  await new Promise(done=>{frameCb=fr=>{const v=vad(fr);if(v.speech){voiced.push(fr);last=performance.now();}
+    const sec=voiced.length*FRAME/SR;$('enrollBar').style.width=Math.min(100,sec/9*100)+'%';$('enrollSec').textContent=sec.toFixed(1)+' s of voice';
+    const el=performance.now()-t0;if((sec>=9&&performance.now()-last>700)||el>25000){frameCb=null;done();}};});
+  const all=new Float32Array(voiced.length*FRAME);voiced.forEach((f,i)=>all.set(f,i*FRAME));
+  if(all.length<SR*4){$('enrollMsg').textContent='I did not hear enough. Please try that passage again, a little closer to the phone.';$('recBtn').textContent='Record again';enrolling=false;return;}
+  // several embeddings per passage (2-second slices) for a robust voiceprint
+  for(let s=0;s+SR*2<=all.length;s+=SR*1.5){enrollEmbs.push(norm(await embed(all.slice(s,s+SR*2))));}
+  enrollStep++;enrolling=false;
+  if(enrollStep<3){$('passage').textContent=PASSAGES[enrollStep];$('enrollMsg').textContent='Passage '+(enrollStep+1)+' of 3';$('recBtn').textContent='Record';$('enrollBar').style.width='0';$('enrollSec').textContent='';return;}
+  await micStop();
+  const embs=(addMode&&VP?VP.embs.map(e=>Array.from(e)):[]).concat(enrollEmbs.map(e=>Array.from(e))).slice(-40);
+  // self-consistency: each new slice scored against all the others (leave-one-out); threshold sits safely below your own scores
+  const selfS=[];for(let i=0;i<enrollEmbs.length;i++){const others=embs.filter((_,j)=>j!==embs.length-enrollEmbs.length+i);selfS.push(scoreList(enrollEmbs[i],others));}
+  selfS.sort((a,b)=>a-b);const p10=selfS[Math.floor(selfS.length*0.1)]||0.6;
+  VP={embs:embs.map(e=>Float32Array.from(e)),threshold:Math.max(0.35,Math.min(0.6,+(p10-0.2).toFixed(2))),updated:new Date().toISOString(),slices:embs.length};
+  const ok=await vpSave(VP);$('enroll').classList.add('hide');showMain();
+  log('sys','Voiceprint saved ('+VP.slices+' samples, strictness '+VP.threshold+')'+(ok?'':' on this phone only (server save failed)')+'. Use "Check my voice" with someone else talking to see the difference.');
+};
+
+// ---------- gate ----------
+function makeGate(onSend,onState){
+  const vad=makeVad();let buf=[];let ring=[];let speechFrames=0,silentFrames=0,inSeg=false,segStart=0,segVerdict=null,segScores=[];
+  let lastOwnerAt=-1e9,lastOtherAt=-1e9,blockedFrames=0,busy=false,t=0;
+  const now=()=>t*20;
+  async function check(){if(busy||!inSeg)return;const voiced=ring.filter(r=>r.sp).map(r=>r.fr);const n=voiced.length*FRAME;if(n<SR*WIN)return;
+    busy=true;const take=Math.min(n,SR*MAXWIN);const all=new Float32Array(take);let o=take;for(let i=voiced.length-1;i>=0&&o>0;i--){const f=voiced[i];const k=Math.min(o,FRAME);all.set(f.subarray(FRAME-k),o-k);o-=k;}
+    try{const s=score(await embed(all));segScores.push(s);const own=s>=VP.threshold;segVerdict=own?'owner':'other';if(own)lastOwnerAt=now();else lastOtherAt=now();onState({score:s,verdict:segVerdict});}catch(e){}busy=false;}
+  function release(force){
+    while(buf.length){const b=buf[0];const age=now()-b.t;
+      let decide=null;
+      if(!b.sp&&!b.seg){decide=(now()-lastOwnerAt<OWNER_TAIL+300&&segVerdict!=='other')?'pass':'mute';}
+      else if(b.seg===curSegId&&segVerdict==='owner')decide='pass';
+      else if(b.seg===curSegId&&segVerdict==='other')decide='mute';
+      else if(b.seg!==curSegId)decide=b.v||'mute';
+      if(!decide){if(age<MAX_HOLD&&!force)break;
+        // short utterance ("yes", "go on"): allow if it is you who has been talking and no other voice cut in since
+        decide=(now()-lastOwnerAt<OWNER_MEMORY&&lastOwnerAt>lastOtherAt)?'pass':'mute';}
+      buf.shift();if(decide==='pass')onSend(b.fr);else{onSend(new Float32Array(FRAME));if(b.sp)blockedFrames++;}
+    }}
+  let curSegId=0;
+  return {frame(fr){t++;const v=vad(fr);ring.push({fr,sp:v.speech});if(ring.length>MAXWIN*SR/FRAME*1.6)ring.shift();
+      if(v.speech){speechFrames++;silentFrames=0;if(!inSeg&&speechFrames>=3){inSeg=true;curSegId++;segVerdict=null;segScores=[];buf.slice(-3).forEach(b=>{b.seg=curSegId;b.sp=true;});}}
+      else{silentFrames++;if(silentFrames>15){if(inSeg){// segment ended: stamp its final verdict on held frames
+            if(!segVerdict){segVerdict=(now()-lastOwnerAt<OWNER_MEMORY&&lastOwnerAt>lastOtherAt)?'owner':'other';}
+            const vd=segVerdict==='owner'?'pass':'mute';buf.forEach(b=>{if(b.seg===curSegId)b.v=vd;});curSegId++;}
+          inSeg=false;speechFrames=0;ring=ring.slice(-10);}}
+      buf.push({fr,t:now(),sp:v.speech,seg:inSeg?curSegId:0});
+      if(inSeg&&t%10===0)check();
+      release(false);},
+    blocked(){return blockedFrames*FRAME/SR;},flush(){release(true);}};
+}
+
+// ---------- JARVIS call (ElevenLabs agent over WebSocket) ----------
+let ws=null,gate=null,outCtx=null,playHead=0,sources=[],lastInterrupt=0,sendBuf=[],sendLen=0,live=false,testing=false,agentTalking=false;
+function b64ToF32(b){const s=atob(b);const n=s.length>>1;const o=new Float32Array(n);for(let i=0;i<n;i++){let v=s.charCodeAt(2*i)|(s.charCodeAt(2*i+1)<<8);if(v>=32768)v-=65536;o[i]=v/32768;}return o;}
+function f32ToB64(f){const u=new Uint8Array(f.length*2);for(let i=0;i<f.length;i++){let v=Math.max(-1,Math.min(1,f[i]));v=v<0?v*32768:v*32767;v=v|0;u[2*i]=v&255;u[2*i+1]=(v>>8)&255;}let s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s);}
+function play(b64){if(!outCtx)return;const f=b64ToF32(b64);const buf=outCtx.createBuffer(1,f.length,SR);buf.copyToChannel(f,0);const s=outCtx.createBufferSource();s.buffer=buf;s.connect(outCtx.destination);
+  const st=Math.max(outCtx.currentTime+0.05,playHead);s.start(st);playHead=st+buf.duration;sources.push(s);s.onended=()=>{sources=sources.filter(x=>x!==s);if(!sources.length){agentTalking=false;$('orb').classList.remove('talking');}};agentTalking=true;$('orb').classList.add('talking');}
+function stopPlay(){sources.forEach(s=>{try{s.stop();}catch(e){}});sources=[];playHead=0;agentTalking=false;$('orb').classList.remove('talking');}
+function sendAudio(fr){sendBuf.push(fr);sendLen+=fr.length;if(sendLen>=SR*0.1){const all=new Float32Array(sendLen);let o=0;for(const f of sendBuf){all.set(f,o);o+=f.length;}sendBuf=[];sendLen=0;if(ws&&ws.readyState===1)ws.send(JSON.stringify({user_audio_chunk:f32ToB64(all)}));}}
+function showLinks(text){const box=$('links');box.innerHTML='<b>Links from JARVIS</b>';String(text||'').split(/\n+/).map(l=>l.trim()).filter(Boolean).forEach(l=>{const m=l.match(/https?:\/\/\S+/);if(m){const a=document.createElement('a');a.href=m[0];a.target='_blank';a.rel='noopener';a.textContent=l.replace(m[0],'').replace(/[:\-–\s]+$/,'').trim()||m[0];box.appendChild(a);}else{const d=document.createElement('div');d.textContent=l;box.appendChild(d);}});box.scrollIntoView({behavior:'smooth',block:'nearest'});}
+let wakeLock=null;
+async function startCall(){
+  live=true;$('orb').textContent='Connecting...';status('Connecting to JARVIS...');
+  outCtx=new AudioContext();await outCtx.resume();
+  await micStart();
+  try{wakeLock=await navigator.wakeLock.request('screen');}catch(e){}
+  gate=makeGate(sendAudio,st=>{const pct=Math.max(0,Math.min(100,Math.round(st.score*100)));$('matchBar').style.width=pct+'%';$('matchBar').style.background=st.verdict==='owner'?'#22c55e':'#f59e0b';$('matchTxt').textContent='Voice match: '+pct+'% '+(st.verdict==='owner'?'- you':'- other voice, blocked');$('orb').classList.toggle('blocked',st.verdict!=='owner');});
+  ws=new WebSocket('wss://api.elevenlabs.io/v1/convai/conversation?agent_id='+AGENT_ID);
+  ws.onopen=()=>{ws.send(JSON.stringify({type:'conversation_initiation_client_data'}));frameCb=fr=>gate.frame(fr);$('orb').textContent='Listening to you';$('orb').classList.add('live');status('Only your voice gets through. Tap the circle to end.');
+    ws.send(JSON.stringify({type:'contextual_update',text:'This call uses Private Voice: speech from anyone other than Dr. Lemus-Rangel is removed on his phone before you hear it, so everything you hear is him.'}));};
+  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data);}catch(x){return;}
+    switch(m.type){
+      case 'ping':ws.send(JSON.stringify({type:'pong',event_id:m.ping_event.event_id}));break;
+      case 'audio':if(m.audio_event.event_id>=lastInterrupt&&m.audio_event.audio_base_64)play(m.audio_event.audio_base_64);break;
+      case 'interruption':lastInterrupt=m.interruption_event.event_id;stopPlay();break;
+      case 'user_transcript':if(m.user_transcription_event&&m.user_transcription_event.user_transcript)log('me','You: '+m.user_transcription_event.user_transcript);break;
+      case 'agent_response':if(m.agent_response_event&&m.agent_response_event.agent_response)log('jv','JARVIS: '+m.agent_response_event.agent_response);break;
+      case 'client_tool_call':{const c=m.client_tool_call;let res='shown';if(c.tool_name==='show_links')showLinks(c.parameters&&c.parameters.links);else res='not available on this page';
+        ws.send(JSON.stringify({type:'client_tool_result',tool_call_id:c.tool_call_id,result:res,is_error:c.tool_name!=='show_links'}));break;}
+      case 'error':log('sys','JARVIS error: '+JSON.stringify(m).slice(0,200));break;}};
+  ws.onclose=ev=>{if(live){log('sys','Call ended'+(ev.reason?': '+ev.reason:'')+'.');endCall();}};
+  ws.onerror=()=>{log('sys','Connection problem. Tap to try again.');};
+  const tick=setInterval(()=>{if(!live){clearInterval(tick);return;}$('blockTxt').textContent='Blocked: '+gate.blocked().toFixed(1)+' s';},500);
+}
+async function endCall(){live=false;frameCb=null;try{gate&&gate.flush();}catch(e){}try{ws&&ws.readyState<2&&ws.close();}catch(e){}ws=null;stopPlay();try{outCtx&&outCtx.close();}catch(e){}outCtx=null;await micStop();try{wakeLock&&wakeLock.release();}catch(e){}
+  $('orb').textContent='Tap to talk';$('orb').classList.remove('live','blocked','talking');status('Ready. Only your voice gets through.');}
+$('orb').onclick=()=>{if(testing)return;live?endCall():startCall().catch(e=>{log('sys','Could not start: '+e.message);endCall();});};
+
+// ---------- check mode (no call) ----------
+$('testBtn').onclick=async()=>{if(live)return;if(testing){testing=false;frameCb=null;await micStop();$('testBtn').textContent='Check my voice (no call)';status('Ready. Only your voice gets through.');return;}
+  testing=true;$('testBtn').textContent='Stop check';status('Talk, then let someone else talk. Green = you, orange = blocked.');await micStart();
+  const g=makeGate(()=>{},st=>{const pct=Math.max(0,Math.min(100,Math.round(st.score*100)));$('matchBar').style.width=pct+'%';$('matchBar').style.background=st.verdict==='owner'?'#22c55e':'#f59e0b';$('matchTxt').textContent='Voice match: '+pct+'% '+(st.verdict==='owner'?'- you':'- other voice, blocked');});
+  frameCb=fr=>g.frame(fr);};
+$('addBtn').onclick=()=>{if(!live&&!testing)showEnroll(true);};
+$('resetBtn').onclick=()=>{if(!live&&!testing&&confirm('Delete your voiceprint and record it again?')){VP=null;showEnroll(false);}};
+$('strict').oninput=e=>{if(!VP)return;VP.threshold=+e.target.value;$('strictVal').textContent=VP.threshold.toFixed(2);};
+$('strict').onchange=()=>{if(VP)vpSave(VP);};
+
+function showMain(){$('main').classList.remove('hide');$('strict').value=VP.threshold;$('strictVal').textContent=VP.threshold.toFixed(2);$('vpInfo').textContent='Voiceprint: '+VP.embs.length+' samples, saved '+(VP.updated||'').slice(0,10)+'. Stored only in your own database and on this phone.';status('Ready. Only your voice gets through.');}
+let DIM=0;async function engineReady(d){DIM=d;if(!KEY)return;$('boot').textContent='';VP=await vpLoad();if(VP&&VP.embs&&VP.embs.length&&VP.embs[0].length===DIM){VP.embs=VP.embs.map(e=>Float32Array.from(e));showMain();}else showEnroll(false);}
+if(!KEY){$('boot').textContent='This page needs your private link. Ask JARVIS for "my Private Voice link".';}
+</script></body></html>
