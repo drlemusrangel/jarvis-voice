@@ -31,7 +31,7 @@
 <p><button class="btn alt" id="testBtn">Check my voice (no call)</button><button class="btn alt" id="addBtn">Improve my voiceprint</button><button class="btn warn" id="resetBtn">Re-record from scratch</button></p>
 <p><small id="vpInfo"></small></p></div>
 </div>
-<p class="sub" style="font-size:11px;opacity:.6">Private Voice v2</p><p class="sub" id="boot">Loading the voice engine (about 30 MB, only the first time)...</p>
+<p class="sub" style="font-size:11px;opacity:.6">Private Voice v3</p><p class="sub" id="boot">Loading the voice engine (about 30 MB, only the first time)...</p>
 </div>
 <script type="module">
 const AGENT_ID='agent_2501m918ks56f2ms2w24rz0605zk';
@@ -43,7 +43,7 @@ const PASSAGES=['JARVIS, this is Doctor Lemus-Rangel. I am recording my voice so
 const $=id=>document.getElementById(id);
 const log=(cls,t)=>{const p=document.createElement('p');p.className=cls;p.textContent=t;$('log').prepend(p);};
 const status=t=>{$('status').textContent=t;};
-const VERSION='v2';
+const VERSION='v3';
 const diag=(event,extra)=>{try{fetch(VP_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:KEY,action:'log',data:Object.assign({event,version:VERSION,ua:navigator.userAgent.slice(0,160)},extra||{})})}).catch(()=>{});}catch(e){}};
 window.addEventListener('error',e=>diag('page_error',{msg:String(e.message||e.error||'').slice(0,300)}));
 window.addEventListener('unhandledrejection',e=>diag('promise_error',{msg:String((e.reason&&e.reason.message)||e.reason||'').slice(0,300)}));
@@ -81,27 +81,35 @@ async function vpLoad(){try{const r=await fetch(VP_URL,{method:'POST',headers:{'
 async function vpSave(d0){const d={...d0,embs:d0.embs.map(e=>Array.from(e,x=>Math.round(x*1e5)/1e5))};try{localStorage.setItem('jarvis_vp',JSON.stringify(d));}catch(e){}
   try{const r=await fetch(VP_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:KEY,action:'save',data:d})});const j=await r.json();return !!(j&&j.ok);}catch(e){return false;}}
 
-// ---------- microphone ----------
-let ac=null,micStream=null,frameCb=null,carry=new Float32Array(0);
+// ---------- microphone (one shared audio engine for the whole visit) ----------
+let ac=null,micStream=null,micSrc=null,tap=null,sp=null,frameCb=null,carry=new Float32Array(0),rawFrames=0;
 const workletSrc=`class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true;}}registerProcessor('tap',Tap);`;
+function feed(x){rawFrames++;const ratio=ac.sampleRate/SR;
+  if(ratio!==1){const n=Math.floor(x.length/ratio);const y=new Float32Array(n);for(let i=0;i<n;i++){const p=i*ratio,j=Math.floor(p),f=p-j;y[i]=x[j]*(1-f)+(x[Math.min(j+1,x.length-1)]||0)*f;}x=y;}
+  const m=new Float32Array(carry.length+x.length);m.set(carry);m.set(x,carry.length);let o=0;
+  while(m.length-o>=FRAME){const fr=m.slice(o,o+FRAME);o+=FRAME;if(frameCb)frameCb(fr);}carry=m.slice(o);}
+function audio(){if(!ac){ac=new AudioContext();}if(ac.state!=='running')ac.resume().catch(()=>{});return ac;}
 async function micStart(){
-  if(ac)return;
-  // create and resume the audio engine synchronously inside the tap (Android requires a user gesture)
-  ac=new AudioContext();const resumed=ac.resume().catch(()=>{});
-  try{micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});}
-  catch(e){try{ac.close();}catch(x){}ac=null;throw e;}
-  await resumed;
-  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc],{type:'text/javascript'})));
-  const src=ac.createMediaStreamSource(micStream);const node=new AudioWorkletNode(ac,'tap');
-  const ratio=ac.sampleRate/SR;
-  node.port.onmessage=e=>{let x=e.data;
-    if(ratio!==1){const n=Math.floor(x.length/ratio);const y=new Float32Array(n);for(let i=0;i<n;i++){const p=i*ratio,j=Math.floor(p),f=p-j;y[i]=x[j]*(1-f)+(x[Math.min(j+1,x.length-1)]||0)*f;}x=y;}
-    const m=new Float32Array(carry.length+x.length);m.set(carry);m.set(x,carry.length);let o=0;
-    while(m.length-o>=FRAME){const fr=m.slice(o,o+FRAME);o+=FRAME;if(frameCb)frameCb(fr);}carry=m.slice(o);};
-  src.connect(node);const g=ac.createGain();g.gain.value=0;node.connect(g).connect(ac.destination);
-  if(ac.state==='suspended')await ac.resume();
+  audio(); // created/resumed synchronously inside the tap (Android requires a user gesture)
+  if(micStream&&micStream.getAudioTracks().some(t=>t.readyState==='live'))return;
+  micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
+  if(ac.state!=='running')await ac.resume().catch(()=>{});
+  if(!tap&&!sp){try{await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc],{type:'text/javascript'})));tap=new AudioWorkletNode(ac,'tap');tap.port.onmessage=e=>feed(e.data);const g=ac.createGain();g.gain.value=0;tap.connect(g).connect(ac.destination);}catch(e){diag('worklet_failed',{msg:String(e&&e.message||e)});}}
+  if(micSrc){try{micSrc.disconnect();}catch(e){}}
+  micSrc=ac.createMediaStreamSource(micStream);
+  if(tap)micSrc.connect(tap);else useScriptProcessor();
+  // watchdog: if the worklet delivers nothing, switch to the older audio path
+  const before=rawFrames;await new Promise(r=>setTimeout(r,1200));
+  if(rawFrames===before){diag('mic_silent_switching',{state:ac.state,rate:ac.sampleRate,track:micStream.getAudioTracks().map(t=>t.readyState+'/'+t.muted).join(',')});
+    if(ac.state!=='running')await ac.resume().catch(()=>{});
+    if(rawFrames===before)useScriptProcessor();}
 }
-async function micStop(){frameCb=null;try{micStream&&micStream.getTracks().forEach(t=>t.stop());}catch(e){}try{ac&&await ac.close();}catch(e){}ac=null;micStream=null;carry=new Float32Array(0);}
+function useScriptProcessor(){if(sp)return;try{if(tap&&micSrc)micSrc.disconnect(tap);}catch(e){}
+  sp=ac.createScriptProcessor(2048,1,1);sp.onaudioprocess=e=>feed(e.inputBuffer.getChannelData(0).slice(0));
+  const g=ac.createGain();g.gain.value=0;micSrc.connect(sp);sp.connect(g).connect(ac.destination);diag('using_script_processor',{});}
+async function micStop(){frameCb=null;carry=new Float32Array(0);}
+function micRelease(){frameCb=null;try{micSrc&&micSrc.disconnect();}catch(e){}micSrc=null;try{micStream&&micStream.getTracks().forEach(t=>t.stop());}catch(e){}micStream=null;if(sp){try{sp.disconnect();}catch(e){}sp=null;}}
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&!live&&!testing&&!enrolling)micRelease();});
 
 // ---------- speech detector (energy + adaptive noise floor) ----------
 function makeVad(){const hist=[];let n=0,floor=-70;return fr=>{let s=0;for(const v of fr)s+=v*v;const db=10*Math.log10(s/fr.length+1e-10);
@@ -173,22 +181,22 @@ function makeGate(onSend,onState){
       buf.push({fr,t:now(),sp:v.speech,seg:inSeg?curSegId:0});
       if(inSeg&&t%10===0)check();
       release(false);},
-    blocked(){return blockedFrames*FRAME/SR;},flush(){release(true);}};
+    blocked(){return blockedFrames*FRAME/SR;},stats(){return {t,speechSegs:curSegId,lastScore:segScores.length?+segScores[segScores.length-1].toFixed(2):null,verdict:segVerdict,blocked:+(blockedFrames*FRAME/SR).toFixed(1)};},flush(){release(true);}};
 }
 
 // ---------- JARVIS call (ElevenLabs agent over WebSocket) ----------
-let ws=null,gate=null,outCtx=null,playHead=0,sources=[],lastInterrupt=0,sendBuf=[],sendLen=0,live=false,testing=false,agentTalking=false;
+let sentChunks=0,audioIn=0;let ws=null,gate=null,outCtx=null,playHead=0,sources=[],lastInterrupt=0,sendBuf=[],sendLen=0,live=false,testing=false,agentTalking=false;
 function b64ToF32(b){const s=atob(b);const n=s.length>>1;const o=new Float32Array(n);for(let i=0;i<n;i++){let v=s.charCodeAt(2*i)|(s.charCodeAt(2*i+1)<<8);if(v>=32768)v-=65536;o[i]=v/32768;}return o;}
 function f32ToB64(f){const u=new Uint8Array(f.length*2);for(let i=0;i<f.length;i++){let v=Math.max(-1,Math.min(1,f[i]));v=v<0?v*32768:v*32767;v=v|0;u[2*i]=v&255;u[2*i+1]=(v>>8)&255;}let s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s);}
 function play(b64){if(!outCtx)return;const f=b64ToF32(b64);const buf=outCtx.createBuffer(1,f.length,SR);buf.copyToChannel(f,0);const s=outCtx.createBufferSource();s.buffer=buf;s.connect(outCtx.destination);
   const st=Math.max(outCtx.currentTime+0.05,playHead);s.start(st);playHead=st+buf.duration;sources.push(s);s.onended=()=>{sources=sources.filter(x=>x!==s);if(!sources.length){agentTalking=false;$('orb').classList.remove('talking');}};agentTalking=true;$('orb').classList.add('talking');}
 function stopPlay(){sources.forEach(s=>{try{s.stop();}catch(e){}});sources=[];playHead=0;agentTalking=false;$('orb').classList.remove('talking');}
-function sendAudio(fr){sendBuf.push(fr);sendLen+=fr.length;if(sendLen>=SR*0.1){const all=new Float32Array(sendLen);let o=0;for(const f of sendBuf){all.set(f,o);o+=f.length;}sendBuf=[];sendLen=0;if(ws&&ws.readyState===1)ws.send(JSON.stringify({user_audio_chunk:f32ToB64(all)}));}}
+function sendAudio(fr){sendBuf.push(fr);sendLen+=fr.length;if(sendLen>=SR*0.1){const all=new Float32Array(sendLen);let o=0;for(const f of sendBuf){all.set(f,o);o+=f.length;}sendBuf=[];sendLen=0;if(ws&&ws.readyState===1){ws.send(JSON.stringify({user_audio_chunk:f32ToB64(all)}));sentChunks++;}}}
 function showLinks(text){const box=$('links');box.innerHTML='<b>Links from JARVIS</b>';String(text||'').split(/\n+/).map(l=>l.trim()).filter(Boolean).forEach(l=>{const m=l.match(/https?:\/\/\S+/);if(m){const a=document.createElement('a');a.href=m[0];a.target='_blank';a.rel='noopener';a.textContent=l.replace(m[0],'').replace(/[:\-–\s]+$/,'').trim()||m[0];box.appendChild(a);}else{const d=document.createElement('div');d.textContent=l;box.appendChild(d);}});box.scrollIntoView({behavior:'smooth',block:'nearest'});}
 let wakeLock=null;
 async function startCall(){
   live=true;$('orb').textContent='Connecting...';status('Connecting to JARVIS...');
-  outCtx=new AudioContext();const micP=micStart();await outCtx.resume();
+  const micP=micStart();outCtx=ac;
   await micP;
   try{wakeLock=await navigator.wakeLock.request('screen');}catch(e){}
   gate=makeGate(sendAudio,st=>{const pct=Math.max(0,Math.min(100,Math.round(st.score*100)));$('matchBar').style.width=pct+'%';$('matchBar').style.background=st.verdict==='owner'?'#22c55e':'#f59e0b';$('matchTxt').textContent='Voice match: '+pct+'% '+(st.verdict==='owner'?'- you':'- other voice, blocked');$('orb').classList.toggle('blocked',st.verdict!=='owner');});
@@ -198,7 +206,7 @@ async function startCall(){
   ws.onmessage=e=>{let m;try{m=JSON.parse(e.data);}catch(x){return;}
     switch(m.type){
       case 'ping':ws.send(JSON.stringify({type:'pong',event_id:m.ping_event.event_id}));break;
-      case 'audio':if(m.audio_event.event_id>=lastInterrupt&&m.audio_event.audio_base_64)play(m.audio_event.audio_base_64);break;
+      case 'audio':audioIn++;if(m.audio_event.event_id>=lastInterrupt&&m.audio_event.audio_base_64)play(m.audio_event.audio_base_64);break;
       case 'interruption':lastInterrupt=m.interruption_event.event_id;stopPlay();break;
       case 'user_transcript':if(m.user_transcription_event&&m.user_transcription_event.user_transcript)log('me','You: '+m.user_transcription_event.user_transcript);break;
       case 'agent_response':if(m.agent_response_event&&m.agent_response_event.agent_response)log('jv','JARVIS: '+m.agent_response_event.agent_response);break;
@@ -207,9 +215,10 @@ async function startCall(){
       case 'error':log('sys','JARVIS error: '+JSON.stringify(m).slice(0,200));break;}};
   ws.onclose=ev=>{diag('call_closed',{code:ev.code,reason:String(ev.reason||'').slice(0,200),blocked:gate?+gate.blocked().toFixed(1):0});if(live){log('sys','Call ended'+(ev.reason?': '+ev.reason:'')+'.');endCall();}};
   ws.onerror=()=>{log('sys','Connection problem. Tap to try again.');};
-  const tick=setInterval(()=>{if(!live){clearInterval(tick);return;}$('blockTxt').textContent='Blocked: '+gate.blocked().toFixed(1)+' s';},500);
+  let lastStat=0;const tick=setInterval(()=>{if(!live){clearInterval(tick);return;}$('blockTxt').textContent='Blocked: '+gate.blocked().toFixed(1)+' s';
+    if(Date.now()-lastStat>5000){lastStat=Date.now();diag('call_stats',Object.assign({raw:rawFrames,ctx:ac&&ac.state,sentChunks,heardBack:audioIn},gate.stats()));}},500);
 }
-async function endCall(){live=false;frameCb=null;try{gate&&gate.flush();}catch(e){}try{ws&&ws.readyState<2&&ws.close();}catch(e){}ws=null;stopPlay();try{outCtx&&outCtx.close();}catch(e){}outCtx=null;await micStop();try{wakeLock&&wakeLock.release();}catch(e){}
+async function endCall(){live=false;frameCb=null;try{gate&&gate.flush();}catch(e){}try{ws&&ws.readyState<2&&ws.close();}catch(e){}ws=null;stopPlay();outCtx=null;await micStop();try{wakeLock&&wakeLock.release();}catch(e){}
   $('orb').textContent='Tap to talk';$('orb').classList.remove('live','blocked','talking');status('Ready. Only your voice gets through.');}
 $('orb').onclick=()=>{if(testing)return;live?endCall():startCall().catch(e=>{diag('call_start_failed',{msg:String(e&&e.message||e),name:e&&e.name});log('sys','Could not start: '+e.message);endCall();});};
 
